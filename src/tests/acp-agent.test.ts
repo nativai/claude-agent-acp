@@ -3863,7 +3863,9 @@ describe("usage_update computation", () => {
         ...ENGINE_1M,
         maxTokens: 400000,
         autoCompactThreshold: 367000,
-        categories: [{ name: "Autocompact buffer", kind: "buffer" as const, tokens: 33000, color: "" }],
+        categories: [
+          { name: "Autocompact buffer", kind: "buffer" as const, tokens: 33000, color: "" },
+        ],
       };
       const point = (update: any) => update._meta?.[CONTEXT_COMPACTION_META_KEY]?.atTokens;
       /** Answers `first` to the session-start read, `then` to every later one. */
@@ -3989,9 +3991,12 @@ describe("usage_update computation", () => {
         });
         await prompt(agent);
         const all = usageOf(updates);
-        expect(all[all.length - 1].size).toBe(1000000);
-        expect(all.filter((u: any) => u.size === 0 && u.cost === undefined && u.used !== 0)).toEqual(
-          [],
+        // The mid-stream update before the result is size 0 (not confirmed yet) — that is
+        // not a retraction. Once the result confirmed 1M, no later update may drop it.
+        const confirmed = all.findIndex((u: any) => u.size === 1000000);
+        expect(confirmed).toBeGreaterThanOrEqual(0);
+        expect(all.slice(confirmed).map((u: any) => u.size)).toEqual(
+          all.slice(confirmed).map(() => 1000000),
         );
       });
     });

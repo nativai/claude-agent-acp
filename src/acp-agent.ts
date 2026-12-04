@@ -2890,7 +2890,8 @@ export class ClaudeAcpAgent implements Agent {
     const engine = usage ? engineContextFromUsage(usage) : undefined;
     if (!usage || !engine) {
       if (session.contextFromEngine !== true) return;
-      const wasKnown = session.contextWindowConfirmed === true || session.autoCompactAt != null;
+      const wasKnown =
+        session.contextWindowConfirmed === true || typeof session.autoCompactAt === "number";
       session.contextWindowConfirmed = false;
       session.autoCompactAt = undefined;
       if (!wasKnown) return;
