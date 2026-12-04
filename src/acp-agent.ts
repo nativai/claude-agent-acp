@@ -142,6 +142,16 @@ const ZERO_USAGE = Object.freeze({
 const DEFAULT_CONTEXT_WINDOW = 200000;
 
 /**
+ * The auto-compact window every engine this adapter starts is given, in tokens, as
+ * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (brick 063fa47d). 1,000,000 = the largest window any model
+ * has, so each model compacts at its OWN full window: measured on CC 2.1.334, a 1M model
+ * then compacts at 967,000 (`autocompactSource: "env"`, beating the server flag's 400,000)
+ * and a 200k model stays at 167,000 (MEASUREMENT.md, addendum 2). A lower point chosen
+ * later is this one line.
+ */
+export const ENFORCED_AUTO_COMPACT_WINDOW = 1_000_000;
+
+/**
  * The `usage_update._meta` key carrying where the engine auto-compacts, in tokens
  * (brick 4f3fa88c). The same key is emitted by codex-acp and pi-acp, so acpx reads one
  * shape for every harness. Absent when the point is unknown or auto-compaction is off.
@@ -156,6 +166,11 @@ export const CONTEXT_COMPACTION_META_KEY = "contextCompaction";
  *
  * ⚠️ `autoCompactThreshold` first, the `buffer` row only as a fallback: on every 200 k
  * model measured the buffer row is ABSENT while the threshold is present.
+ *
+ * `window` can legitimately read 400,000 on a 1M model: once the engine applies a
+ * server-lowered auto window, `maxTokens` is that window — the one it measures usage
+ * against and compacts in (brick 063fa47d MEASUREMENT.md) — while `modelUsage.contextWindow`
+ * still says 1,000,000.
  */
 export function engineContextFromUsage(
   usage: Pick<
@@ -435,6 +450,13 @@ type Session = {
   /** Where the engine auto-compacts, in tokens, from its own report; `null` = it does not
    *  (auto-compaction off); absent = not read yet. Cleared on a model switch. */
   autoCompactAt?: number | null;
+  /** The window and point were last set by the ENGINE's own report (brick 063fa47d). From
+   *  then on the engine is the only authority: a `result`'s `modelUsage.contextWindow` no
+   *  longer overwrites the window, and a failed re-read reports UNKNOWN instead of keeping
+   *  the engine's last value. See {@link ClaudeAcpAgent.refreshEngineContext}. */
+  contextFromEngine?: boolean;
+  /** Serialized engine re-reads; `queued` coalesces calls made while one waits to start. */
+  engineRefresh?: { tail: Promise<void>; queued: boolean; usedIfUnknown: number };
   /** Accumulated task list for the session, keyed by task ID. Task IDs are
    *  per-session, so this state must not be shared across sessions. */
   taskState: TaskState;
@@ -833,6 +855,10 @@ export class ClaudeAcpAgent implements Agent {
   gatewayAuthRequest?: GatewayAuthRequest;
   /** Maps parent tool use ID → subagent info for spawned teammates. */
   subagentCache: Map<string, SubagentInfo> = new Map();
+  /** Bound on one engine re-read ({@link refreshEngineContext}). A turn's end awaits the
+   *  pending re-read, so this caps how long a hung control request can hold it. Measured:
+   *  a summary read answers in ~80 ms (brick 063fa47d). */
+  engineRereadTimeoutMs = 5_000;
 
   /**
    * Creation params of the most recent `session/fork` on this connection.
@@ -1395,6 +1421,7 @@ export class ClaudeAcpAgent implements Agent {
                     ...withMeta(contextCompactionMeta(session)),
                   },
                 });
+                void this.refreshEngineContext(params.sessionId, 0);
                 break;
               }
               case "local_command_output": {
@@ -1426,6 +1453,10 @@ export class ClaudeAcpAgent implements Agent {
                           : stopReason === "max_turn_requests"
                             ? "max_turns"
                             : "end_turn"));
+                  // The re-read a `result` started must reach acpx INSIDE the turn: acpx
+                  // records a usage_update through the prompt it belongs to. Bounded by
+                  // ENGINE_REREAD_TIMEOUT_MS per read, so a hung read cannot wedge the turn.
+                  await session.engineRefresh?.tail;
                   await sendCompleting(endReason);
                   return {
                     stopReason,
@@ -1656,16 +1687,13 @@ export class ClaudeAcpAgent implements Agent {
             // (e.g. a turn with no top-level assistant message) would
             // otherwise discard the window learned on a prior turn and
             // leave the next prompt's mid-stream updates reporting 200k.
-            if (matchingModelUsage) {
-              const windowChanged = session.contextWindowSize !== matchingModelUsage.contextWindow;
+            // ⚠️ DO NOT drop the `contextFromEngine` guard. modelUsage says 1,000,000 for a
+            // 1M model even while the engine compacts at a server-lowered 400,000 window
+            // (brick 063fa47d MEASUREMENT.md): overwriting the engine's window here flips
+            // `size` 400k → 1M → 400k on every turn. The engine re-read below decides instead.
+            if (matchingModelUsage && session.contextFromEngine !== true) {
               session.contextWindowSize = matchingModelUsage.contextWindow;
               session.contextWindowConfirmed = true;
-              // A window the engine report did not predict (a fallback model, say) has
-              // its own compaction point — re-read it rather than keep the old one.
-              if (windowChanged) {
-                session.autoCompactAt = undefined;
-                setTimeout(() => void this.sendEngineContextUpdate(params.sessionId), 0);
-              }
             }
 
             // Task-notification followups are autonomous work triggered by a
@@ -1728,6 +1756,9 @@ export class ClaudeAcpAgent implements Agent {
                 },
               });
             }
+            // The point can move between any two requests (lowered, raised, cleared): ask
+            // the engine again; awaited before the turn reports idle.
+            void this.refreshEngineContext(params.sessionId, lastAssistantTotalUsage ?? 0);
 
             if (session.cancelled) {
               if (!isTaskNotification) {
@@ -1845,6 +1876,12 @@ export class ClaudeAcpAgent implements Agent {
                     ...withMeta(contextCompactionMeta(session)),
                   },
                 });
+              }
+              // A lowered window is applied when the engine builds a request: it is readable
+              // from the first `message_start` of a process (MEASUREMENT.md addendum), so a
+              // resumed or respawned session learns it before it can compact inside the turn.
+              if (message.event.type === "message_start") {
+                void this.refreshEngineContext(params.sessionId, lastAssistantTotalUsage);
               }
             }
             for (const notification of streamEventToAcpNotifications(
@@ -2777,6 +2814,102 @@ export class ClaudeAcpAgent implements Agent {
     session.contextWindowSize = engine.window;
     session.contextWindowConfirmed = true;
     session.autoCompactAt = engine.compactAt;
+    session.contextFromEngine = true;
+    await this.client.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: "usage_update",
+        used: usage.totalTokens,
+        size: reportedContextWindow(session),
+        ...withMeta(contextCompactionMeta(session)),
+      },
+    });
+  }
+
+  /**
+   * Ask the engine again where it compacts, and report it ONLY IF IT CHANGED (brick 063fa47d).
+   * The point moves after session start: Claude Code applies a server-lowered auto window
+   * (1M model: 967,000 → 367,000) when it builds the first request of a process, and can
+   * later raise or clear it — so this runs on every top-level `message_start`, every `result`
+   * and every `compact_boundary`. Serialized per session; a call made while one is waiting to
+   * start joins it. Never throws.
+   *
+   * A failed or timed-out re-read reports UNKNOWN (size 0, no point), never the last value:
+   * the point is exactly the number known to move between two reads, so after a failed read
+   * the last one is no longer live (Daniel, 7f61daf9 DECISION.md: unknown ⇒ 0, never a
+   * guess). Only what the engine itself said is retracted — a session whose window came from
+   * a `result` alone (the engine never answered) is left as it was.
+   */
+  private refreshEngineContext(sessionId: string, usedIfUnknown: number): Promise<void> {
+    const session = this.sessions[sessionId];
+    if (!session) return Promise.resolve();
+    const refresh = (session.engineRefresh ??= {
+      tail: Promise.resolve(),
+      queued: false,
+      usedIfUnknown,
+    });
+    refresh.usedIfUnknown = usedIfUnknown;
+    if (refresh.queued) return refresh.tail;
+    refresh.queued = true;
+    refresh.tail = refresh.tail.then(async () => {
+      refresh.queued = false;
+      try {
+        await this.rereadEngineContext(sessionId, session, refresh);
+      } catch (error) {
+        this.logger.error(`[claude-agent-acp] engine context re-read failed: ${String(error)}`);
+      }
+    });
+    return refresh.tail;
+  }
+
+  private async rereadEngineContext(
+    sessionId: string,
+    session: Session,
+    refresh: { usedIfUnknown: number },
+  ): Promise<void> {
+    let usage: SDKControlGetContextUsageResponse | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      usage = await Promise.race([
+        session.query.getContextUsage({ detail: "summary" }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`no answer in ${this.engineRereadTimeoutMs} ms`)),
+            this.engineRereadTimeoutMs,
+          );
+        }),
+      ]);
+    } catch (error) {
+      this.logger.error(
+        `[claude-agent-acp] getContextUsage re-read failed for ${sessionId}: ${String(error)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (this.sessions[sessionId] !== session) return;
+    const engine = usage ? engineContextFromUsage(usage) : undefined;
+    if (!usage || !engine) {
+      if (session.contextFromEngine !== true) return;
+      const wasKnown = session.contextWindowConfirmed === true || session.autoCompactAt != null;
+      session.contextWindowConfirmed = false;
+      session.autoCompactAt = undefined;
+      if (!wasKnown) return;
+      await this.client.sessionUpdate({
+        sessionId,
+        update: { sessionUpdate: "usage_update", used: refresh.usedIfUnknown, size: 0 },
+      });
+      return;
+    }
+    const changed =
+      session.contextFromEngine !== true ||
+      session.contextWindowConfirmed !== true ||
+      session.contextWindowSize !== engine.window ||
+      session.autoCompactAt !== engine.compactAt;
+    session.contextWindowSize = engine.window;
+    session.contextWindowConfirmed = true;
+    session.autoCompactAt = engine.compactAt;
+    session.contextFromEngine = true;
+    if (!changed) return;
     await this.client.sessionUpdate({
       sessionId,
       update: {
@@ -3404,6 +3537,12 @@ export class ClaudeAcpAgent implements Agent {
         // `Tm("rg")` resolves on PATH; otherwise it falls through to embedded
         // rg, i.e. today's behaviour. (brick 1e2d905a, finding F1)
         USE_BUILTIN_RIPGREP: "0",
+        // Default only (brick 063fa47d, Daniel 2026-12-04: "we need to enforce the maximum";
+        // when to hand over is atrium's decision). Without it Claude Code compacts a 1M model
+        // at a server-flag-lowered 400k window; with it at the model's full window (the
+        // engine clamps the value to a smaller model's). process.env and the caller's env
+        // still win, so a test session can lower the window on purpose.
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(ENFORCED_AUTO_COMPACT_WINDOW),
         ...process.env,
         ...userProvidedOptions?.env,
         ...createEnvForGateway(this.gatewayAuthRequest),

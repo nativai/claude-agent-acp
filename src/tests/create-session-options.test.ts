@@ -320,6 +320,47 @@ describe("createSession options merging", () => {
     });
   });
 
+  // brick 063fa47d: every engine compacts at its model's FULL window, whatever the server
+  // flag says (Daniel 2026-12-04) — unless the environment already chose a window.
+  describe("CLAUDE_CODE_AUTO_COMPACT_WINDOW enforcement", () => {
+    let original: string | undefined;
+
+    beforeEach(() => {
+      original = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+      delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    });
+
+    afterEach(() => {
+      if (original !== undefined) {
+        process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = original;
+      } else {
+        delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+      }
+    });
+
+    it("passes the enforced maximum (1,000,000) to every engine it starts", async () => {
+      const { ENFORCED_AUTO_COMPACT_WINDOW } = await import("../acp-agent.js");
+      expect(ENFORCED_AUTO_COMPACT_WINDOW).toBe(1_000_000);
+      await agent.newSession({ cwd: "/test", mcpServers: [] });
+      expect(capturedOptions?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+    });
+
+    it("respects a window the adapter's own environment already sets (a test session lowering it)", async () => {
+      process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "100000";
+      await agent.newSession({ cwd: "/test", mcpServers: [] });
+      expect(capturedOptions?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("100000");
+    });
+
+    it("respects a caller-provided env window", async () => {
+      await agent.newSession({
+        cwd: "/test",
+        mcpServers: [],
+        _meta: { claudeCode: { options: { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "150000" } } } },
+      });
+      expect(capturedOptions?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("150000");
+    });
+  });
+
   it("allows user-provided env vars to override process.env entries", async () => {
     await agent.newSession({
       cwd: "/test",

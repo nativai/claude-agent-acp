@@ -3769,7 +3769,7 @@ describe("usage_update computation", () => {
     it("the session-start read reports the true window and compaction point BEFORE any turn, and every later update carries them", async () => {
       const { agent, updates } = createMockAgentWithCapture();
       injectSession(agent, opusTurn());
-      withEngine(agent, async () => ENGINE_1M);
+      const read = withEngine(agent, async () => ENGINE_1M);
 
       await (agent as any).sendEngineContextUpdate("test-session");
       const [start] = usageOf(updates);
@@ -3781,6 +3781,9 @@ describe("usage_update computation", () => {
       });
 
       await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      // brick 063fa47d: the engine WAS asked again (message_start + result) — an unchanged
+      // answer sends nothing, so still exactly start + message_start + result.
+      expect(read).toHaveBeenCalledTimes(3);
       const all = usageOf(updates);
       expect(all).toHaveLength(3);
       for (const update of all) {
@@ -3850,6 +3853,146 @@ describe("usage_update computation", () => {
         used: 0,
         size: 200000,
         _meta: { [CONTEXT_COMPACTION_META_KEY]: { atTokens: 167000 } },
+      });
+    });
+
+    describe("the point moves after start — re-read and report on change (brick 063fa47d)", () => {
+      // MEASURED (063fa47d MEASUREMENT.md, CC 2.1.334, sub10, opus-5-5): 1,000,000 / 967,000
+      // at process start, 400,000 / 367,000 from the first request on; modelUsage stays 1M.
+      const ENGINE_LOWERED = {
+        ...ENGINE_1M,
+        maxTokens: 400000,
+        autoCompactThreshold: 367000,
+        categories: [{ name: "Autocompact buffer", kind: "buffer" as const, tokens: 33000, color: "" }],
+      };
+      const point = (update: any) => update._meta?.[CONTEXT_COMPACTION_META_KEY]?.atTokens;
+      /** Answers `first` to the session-start read, `then` to every later one. */
+      function engineThen(agent: ClaudeAcpAgent, first: unknown, then: () => Promise<unknown>) {
+        let calls = 0;
+        return withEngine(agent, async () => (++calls === 1 ? first : then()));
+      }
+      const prompt = (agent: ClaudeAcpAgent) =>
+        agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+      it("a point that drops after the first request sends exactly one update with the new point, and the turn ends on it", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        engineThen(agent, ENGINE_1M, async () => ENGINE_LOWERED);
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+
+        const all = usageOf(updates);
+        const reread = all.filter((u: any) => u.cost === undefined && point(u) === 367000);
+        expect(reread).toHaveLength(1);
+        expect(reread[0]).toMatchObject({ size: 400000 });
+        // Every update after the drop carries the new point — including the result's,
+        // whose modelUsage says 1,000,000 (the contextFromEngine guard).
+        const firstDrop = all.findIndex((u: any) => point(u) === 367000);
+        for (const update of all.slice(firstDrop)) {
+          expect(update.size).toBe(400000);
+          expect(point(update)).toBe(367000);
+        }
+        expect(agent.sessions["test-session"].contextWindowSize).toBe(400000);
+      });
+
+      it("NEGATIVE for the contextFromEngine guard: an engine-read 400k window is not overwritten by modelUsage 1M", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        withEngine(agent, async () => ENGINE_LOWERED);
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+        // A flip to 1M and back would show as a 1M update here.
+        expect(usageOf(updates).map((u: any) => u.size)).toEqual([400000, 400000, 400000]);
+      });
+
+      it("a later RAISE is reported too", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        engineThen(agent, ENGINE_LOWERED, async () => ENGINE_1M);
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+        const all = usageOf(updates);
+        expect(all.filter((u: any) => u.cost === undefined && point(u) === 967000)).toHaveLength(1);
+        expect(all[all.length - 1]).toMatchObject({ size: 1000000 });
+        expect(point(all[all.length - 1])).toBe(967000);
+      });
+
+      it("the lowering is learned MID-turn, from message_start alone (a turn with no result)", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, [
+          createStreamEvent("message_start", {
+            model: "claude-opus-5-5",
+            usage: {
+              input_tokens: 5,
+              output_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+          }),
+          { type: "system", subtype: "session_state_changed", state: "idle" },
+        ]);
+        engineThen(agent, ENGINE_1M, async () => ENGINE_LOWERED);
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+        const all = usageOf(updates);
+        expect(point(all[all.length - 1])).toBe(367000);
+      });
+
+      it("a compact_boundary triggers a re-read", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, [
+          { type: "system", subtype: "compact_boundary", session_id: "test-session" },
+          { type: "system", subtype: "session_state_changed", state: "idle" },
+        ]);
+        engineThen(agent, ENGINE_LOWERED, async () => ENGINE_1M);
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+        const all = usageOf(updates);
+        expect(point(all[all.length - 1])).toBe(967000);
+      });
+
+      it("a FAILED re-read reports unknown (size 0, no point) — never the engine's last value", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        engineThen(agent, ENGINE_LOWERED, async () => {
+          throw new Error("control request failed");
+        });
+        await (agent as any).sendEngineContextUpdate("test-session");
+        await prompt(agent);
+        const all = usageOf(updates);
+        const firstUnknown = all.findIndex((u: any) => u.size === 0);
+        expect(firstUnknown).toBeGreaterThan(0);
+        for (const update of all.slice(firstUnknown)) {
+          expect(update.size).toBe(0);
+          expect(update._meta?.[CONTEXT_COMPACTION_META_KEY]).toBeUndefined();
+        }
+      });
+
+      it("a HUNG re-read times out, cannot wedge the turn's end, and reports unknown", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        agent.engineRereadTimeoutMs = 20;
+        engineThen(agent, ENGINE_LOWERED, () => new Promise(() => {}));
+        await (agent as any).sendEngineContextUpdate("test-session");
+        const response = await prompt(agent);
+        expect(response.stopReason).toBe("end_turn");
+        const all = usageOf(updates);
+        expect(all[all.length - 1].size).toBe(0);
+        expect(point(all[all.length - 1])).toBeUndefined();
+      });
+
+      it("a session the engine never answered keeps the result's window: a failed re-read retracts nothing", async () => {
+        const { agent, updates } = createMockAgentWithCapture();
+        injectSession(agent, opusTurn());
+        withEngine(agent, async () => {
+          throw new Error("control request failed");
+        });
+        await prompt(agent);
+        const all = usageOf(updates);
+        expect(all[all.length - 1].size).toBe(1000000);
+        expect(all.filter((u: any) => u.size === 0 && u.cost === undefined && u.used !== 0)).toEqual(
+          [],
+        );
       });
     });
   });
