@@ -338,11 +338,11 @@ describe("createSession options merging", () => {
       }
     });
 
-    it("passes the enforced maximum (1,000,000) to every engine it starts", async () => {
+    it("passes the enforced above-every-window value (100,000,000) to every engine it starts", async () => {
       const { ENFORCED_AUTO_COMPACT_WINDOW } = await import("../acp-agent.js");
-      expect(ENFORCED_AUTO_COMPACT_WINDOW).toBe(1_000_000);
+      expect(ENFORCED_AUTO_COMPACT_WINDOW).toBe(100_000_000);
       await agent.newSession({ cwd: "/test", mcpServers: [] });
-      expect(capturedOptions?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+      expect(capturedOptions?.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("100000000");
     });
 
     it("respects a window the adapter's own environment already sets (a test session lowering it)", async () => {

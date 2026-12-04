@@ -143,13 +143,14 @@ const DEFAULT_CONTEXT_WINDOW = 200000;
 
 /**
  * The auto-compact window every engine this adapter starts is given, in tokens, as
- * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (brick 063fa47d). 1,000,000 = the largest window any model
- * has, so each model compacts at its OWN full window: measured on CC 2.1.334, a 1M model
- * then compacts at 967,000 (`autocompactSource: "env"`, beating the server flag's 400,000)
- * and a 200k model stays at 167,000 (MEASUREMENT.md, addendum 2). A lower point chosen
- * later is this one line.
+ * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (brick 063fa47d). The value sits above every model's window
+ * on purpose: the engine clamps it to each model's OWN window, so each model compacts at its full
+ * window and a future model larger than 1M is not capped below its maximum. Measured on CC 2.1.334
+ * with 100,000,000: claude-opus-5-5 → 1,000,000 / 967,000, haiku-4-5 → 200,000 / 167,000,
+ * `autocompactSource: "env"`, beating the server flag's 400,000 (MEASUREMENT.md, addendum 3).
+ * A lower compaction point chosen later is this one line.
  */
-export const ENFORCED_AUTO_COMPACT_WINDOW = 1_000_000;
+export const ENFORCED_AUTO_COMPACT_WINDOW = 100_000_000;
 
 /**
  * The `usage_update._meta` key carrying where the engine auto-compacts, in tokens
@@ -3541,7 +3542,7 @@ export class ClaudeAcpAgent implements Agent {
         // Default only (brick 063fa47d, Daniel 2026-12-04: "we need to enforce the maximum";
         // when to hand over is atrium's decision). Without it Claude Code compacts a 1M model
         // at a server-flag-lowered 400k window; with it at the model's full window (the
-        // engine clamps the value to a smaller model's). process.env and the caller's env
+        // value is above every window; the engine clamps it to the model's own). process.env and the caller's env
         // still win, so a test session can lower the window on purpose.
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(ENFORCED_AUTO_COMPACT_WINDOW),
         ...process.env,
