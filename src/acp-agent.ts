@@ -349,16 +349,18 @@ export const TASK_OUTPUT_MAX_FAILURES = 3;
 /** Whole-params cap, bytes of JSON (UTF-8). */
 export const BACKGROUND_TASKS_PARAMS_MAX_BYTES = 6144;
 /**
- * ⚠️ `lastLine` / `lastLineBytes` gate — OFF until acpx-ui's cold-read marker recovery is live
- * (CONCEPTION §13.3 "Required acpx-ui companion before `lastLine` reaches any box", release order
- * steps 1–3). Output lines make set lines frequent enough to push the `acpx/turn` marker out of a
- * cold read's 16 KB window; without the recovery an OPEN turn then reads not-running.
+ * ⚠️ `lastLine` / `lastLineBytes` gate — ON since release bgw-cb4ff31b, which ships with the acpx-ui
+ * release that carries the cold-read marker recovery (CONCEPTION §13.3 "Required acpx-ui companion
+ * before `lastLine` reaches any box"; both pins move in the same refresh). Output lines make set
+ * lines frequent enough to push the `acpx/turn` marker out of a cold read's 16 KB window; an acpx-ui
+ * WITHOUT that recovery would read an OPEN turn as not-running. Do not pair this adapter with such
+ * an acpx-ui: turn it back to `false` instead.
  * While OFF, refreshes are keepalive-only (5 min) — the HoD's stated fallback — and every other v2
- * field is sent. Switching it on is a one-line change to `true` here, in its own commit, once the
- * acpx-ui Phase 3 lane is on staging. Pinned by the "gate defaults OFF" row in
+ * field is still sent. Pinned by the "gate default is ON" row; the OFF behaviour stays covered
+ * through the per-instance override (`agent.backgroundTaskLastLine = false`) in
  * src/tests/background-tasks-v2.test.ts.
  */
-export const BACKGROUND_TASK_LAST_LINE_ENABLED = false;
+export const BACKGROUND_TASK_LAST_LINE_ENABLED = true;
 const TASK_DESCRIPTION_MAX_UNITS = 200;
 const TASK_DESCRIPTION_SQUEEZED_UNITS = 80;
 const TASK_DESCRIPTION_MIN_UNITS = 32;

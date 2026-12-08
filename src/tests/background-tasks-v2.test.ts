@@ -374,10 +374,25 @@ describe("cadence (T5, T6, T14, T15)", () => {
     expect(lastOf(refreshes).tasks[0].lastLine).toMatch(/^x+…?$/);
   });
 
-  it("gate defaults OFF: no lastLine ever, and growing output refreshes only at the 5-min keepalive", async () => {
-    expect(BACKGROUND_TASK_LAST_LINE_ENABLED).toBe(false);
+  it("gate default is ON (release bgw-cb4ff31b): a default agent sends lastLine and refreshes on change", async () => {
+    expect(BACKGROUND_TASK_LAST_LINE_ENABLED).toBe(true);
     const t0 = Date.now();
     const t = setup({
+      getTaskOutput: async () => outputOf("tick " + Math.floor((Date.now() - t0) / S) + "\n"),
+    });
+    expect(t.agent.backgroundTaskLastLine).toBe(true);
+    await launch(t, "b1", "Bash", { run_in_background: true }, [task("b1")]);
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    const sent = bg(t.wire);
+    expect(sent.length).toBeGreaterThan(3); // more than membership + two keepalives: refreshes
+    expect(lastOf(sent).tasks[0].lastLine).toMatch(/^tick \d+$/);
+    expect(lastOf(sent).tasks[0].lastLineBytes).toBe(lastOf(sent).tasks[0].lastLine.length);
+  });
+
+  it("gate OFF (per-instance override): no lastLine ever, and growing output refreshes only at the 5-min keepalive", async () => {
+    const t0 = Date.now();
+    const t = setup({
+      lastLine: false,
       getTaskOutput: async () => outputOf("tick " + Math.floor((Date.now() - t0) / S) + "\n"),
     });
     expect(t.agent.backgroundTaskLastLine).toBe(false);
