@@ -333,25 +333,210 @@ export const PROMPT_LIFECYCLE_NOTIFICATION = "_claude/promptLifecycle";
  *  that started it, once `task_started` named one. */
 export const BACKGROUND_TASKS_NOTIFICATION = "_claude/backgroundTasks";
 
+/** Phase 3 (brick cb4ff31b, CONCEPTION §13.3 Contract 1): `_claude/backgroundTasks` v2. Every field
+ *  below is optional on the wire, the v1 fields and REPLACE semantics are unchanged, and each
+ *  payload carries the current value of every field it includes. */
+/** Sent on every payload: this adapter re-sends a non-empty set at least this often. */
+export const BACKGROUND_TASKS_KEEPALIVE_MS = 300_000;
+/** A refresh carrying changed output is sent at most once per this interval. */
+export const BACKGROUND_TASKS_REFRESH_MIN_MS = 120_000;
+/** In-process `getTaskOutput` poll (and refresh evaluation) period while the set is non-empty. */
+export const TASK_OUTPUT_POLL_MS = 30_000;
+/** Each `getTaskOutput` call is raced against this; a late answer counts as a failure. */
+export const TASK_OUTPUT_TIMEOUT_MS = 5_000;
+/** After this many consecutive failures a task is no longer polled and its output fields are omitted. */
+export const TASK_OUTPUT_MAX_FAILURES = 3;
+/** Whole-params cap, bytes of JSON (UTF-8). */
+export const BACKGROUND_TASKS_PARAMS_MAX_BYTES = 6144;
+/**
+ * ⚠️ `lastLine` / `lastLineBytes` gate — OFF until acpx-ui's cold-read marker recovery is live
+ * (CONCEPTION §13.3 "Required acpx-ui companion before `lastLine` reaches any box", release order
+ * steps 1–3). Output lines make set lines frequent enough to push the `acpx/turn` marker out of a
+ * cold read's 16 KB window; without the recovery an OPEN turn then reads not-running.
+ * While OFF, refreshes are keepalive-only (5 min) — the HoD's stated fallback — and every other v2
+ * field is sent. Switching it on is a one-line change to `true` here, in its own commit, once the
+ * acpx-ui Phase 3 lane is on staging. Pinned by the "gate defaults OFF" row in
+ * src/tests/background-tasks-v2.test.ts.
+ */
+export const BACKGROUND_TASK_LAST_LINE_ENABLED = false;
+const TASK_DESCRIPTION_MAX_UNITS = 200;
+const TASK_DESCRIPTION_SQUEEZED_UNITS = 80;
+const TASK_LAST_LINE_MAX_UNITS = 160;
+const TASK_LAST_LINE_MAX_TASKS = 3;
+const MAX_PAYLOAD_TASKS = 20;
+const BASH_TIMEOUT_MAX_MS = 7_200_000;
+const MONITOR_TIMEOUT_MAX_MS = 1_800_000;
+
+/** ext-notification for turns the SDK runs while no prompt is in flight (a background task's
+ *  completion wake, a Monitor tick, a teammate message): `{ sessionId, at, state }`, sent on each
+ *  change of the SDK's `session_state_changed` state — and never during a prompt, whose turns acpx
+ *  frames itself (CONCEPTION §13.3 Contract 2, D9's exact end signal). */
+export const SESSION_STATE_NOTIFICATION = "_claude/sessionState";
+
 type BackgroundTaskPayload = {
   taskId: string;
   taskType: string;
   description: string;
   startedAt: string;
   toolName?: string;
+  timeoutMs?: number;
+  persistent?: true;
+  parentTaskId?: string;
+  outputBytes?: number;
+  outputChangedAt?: string;
+  lastLine?: string;
+  lastLineBytes?: number;
+};
+
+/** What the poller knows of one task's output. */
+type TaskOutputState = {
+  outputBytes?: number;
+  outputChangedAt?: string;
+  lastLine?: string;
+  lastLineBytes?: number;
+  failures: number;
+  /** Polling gave up on this task ({@link TASK_OUTPUT_MAX_FAILURES}); its output fields are omitted. */
+  stopped: boolean;
 };
 
 /** Per-session state behind {@link BACKGROUND_TASKS_NOTIFICATION}. */
 type BackgroundTaskTracker = {
   /** The live non-ambient set as last reported by the SDK, in its order. */
-  live: Array<{ taskId: string; taskType: string; description: string }>;
+  live: Array<{ taskId: string; taskType: string; description: string; parentTaskId?: string }>;
   /** First sight of each live task id (ISO), so `startedAt` never moves. */
   startedAt: Map<string, string>;
   /** taskId → the originating tool's name, from `task_started.tool_use_id`. */
   toolNames: Map<string, string>;
-  /** The last payload's tasks, serialized; a repeat is not sent. */
+  /** taskId → the originating `tool_use_id`, to read the launch input (Bash/Monitor timeouts). */
+  toolUseIds?: Map<string, string>;
+  /** taskId → Monitor's tool result `{ timeoutMs, persistent }`. */
+  monitorResults?: Map<string, { timeoutMs?: number; persistent?: boolean }>;
+  /** taskId → the poller's view of its output. */
+  output?: Map<string, TaskOutputState>;
+  /** The last DELIVERED payload's tasks without output fields; an event with the same membership is not sent. */
   lastSentKey?: string;
+  /** The last delivered payload's tasks with output fields; a refresh is due when they differ. */
+  lastSentFullKey?: string;
+  /** Wall clock (ms) of the last delivered payload — keepalive and refresh spacing. */
+  lastSentAt?: number;
+  /** The 30 s poll / refresh timer, set only while the set is non-empty. */
+  timer?: ReturnType<typeof setInterval>;
+  ticking?: boolean;
+  /** `getTaskOutput` exists on this session's query: detected once per query. */
+  pollQuery?: unknown;
+  canPoll?: boolean;
 };
+
+let loggedNoTaskOutput = false;
+
+// The escape characters ARE the point of these three patterns.
+// eslint-disable-next-line no-control-regex
+const ANSI_CSI = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+// OSC: ESC ] … terminated by BEL or ST (ESC \).
+// eslint-disable-next-line no-control-regex
+const ANSI_OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g;
+// Every C0 control except tab, DEL, and the C1 range; ESC itself included (a stray one).
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/g;
+
+/** Cut `text` to at most `max` UTF-16 units, ending in `…` when cut; never splits a surrogate pair. */
+export function truncateUnits(text: string, max: number): string {
+  // ⚠️ Keep this guard: the SDK types say `description` is a string, but a malformed entry must
+  // pass through as v1 passed it — a throw here ends the prompt's turn (prompt-lifecycle P2 and
+  // the "malformed entry" row in background-tasks-v2.test.ts).
+  if (typeof text !== "string" || text.length <= max) return text;
+  let end = max - 1;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end) + "…";
+}
+
+/** The last non-empty line of a task's output tail, as `lastLine` / `lastLineBytes` (Contract 1):
+ *  ANSI CSI/OSC removed, other control characters except tab → space, trimmed, ≤ 160 units.
+ *  `lastLineBytes` is the UTF-8 length of the cleaned line before trimming and truncation. */
+export function lastOutputLine(
+  output: string,
+): { lastLine: string; lastLineBytes: number } | undefined {
+  const lines = output.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]
+      .replace(ANSI_OSC, "")
+      .replace(ANSI_CSI, "")
+      .replace(CONTROL_CHARS, " ");
+    const trimmed = cleaned.trim();
+    if (trimmed.length === 0) continue;
+    return {
+      lastLine: truncateUnits(trimmed, TASK_LAST_LINE_MAX_UNITS),
+      lastLineBytes: Buffer.byteLength(cleaned, "utf8"),
+    };
+  }
+  return undefined;
+}
+
+/** A validated `get_task_output` answer, or undefined for any other shape. */
+function validTaskOutput(
+  r: unknown,
+): { output: string; total_bytes: number; truncated: boolean } | undefined {
+  if (!r || typeof r !== "object") return undefined;
+  const o = r as { output?: unknown; total_bytes?: unknown; truncated?: unknown };
+  if (typeof o.output !== "string") return undefined;
+  if (typeof o.total_bytes !== "number" || !Number.isInteger(o.total_bytes) || o.total_bytes < 0)
+    return undefined;
+  if (typeof o.truncated !== "boolean") return undefined;
+  return { output: o.output, total_bytes: o.total_bytes, truncated: o.truncated };
+}
+
+/** A positive finite number clamped to 1..max, else undefined. A non-positive or non-numeric
+ *  timeout is "unknown", never a 1 ms deadline (which would read as overdue at once). */
+function clampTimeout(value: unknown, max: number): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.min(Math.max(Math.round(value), 1), max);
+}
+
+function trackerOf(session: Session): BackgroundTaskTracker {
+  return (session.backgroundTasks ??= { live: [], startedAt: new Map(), toolNames: new Map() });
+}
+
+function withoutOutputFields(task: BackgroundTaskPayload): BackgroundTaskPayload {
+  const rest = { ...task };
+  delete rest.outputBytes;
+  delete rest.outputChangedAt;
+  delete rest.lastLine;
+  delete rest.lastLineBytes;
+  return rest;
+}
+
+/**
+ * The whole-params cap (Contract 1): over {@link BACKGROUND_TASKS_PARAMS_MAX_BYTES} of JSON, drop
+ * `lastLine`/`lastLineBytes` oldest-started first, then cut descriptions to 80 units, then keep the
+ * first 20 tasks — in that order, each step only while still over.
+ */
+export function capBackgroundTasksParams(params: { tasks: BackgroundTaskPayload[] }): void {
+  const fits = () =>
+    Buffer.byteLength(JSON.stringify(params), "utf8") <= BACKGROUND_TASKS_PARAMS_MAX_BYTES;
+  if (fits()) return;
+  const withLine = params.tasks
+    .filter((t) => t.lastLine !== undefined)
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  for (const t of withLine) {
+    delete t.lastLine;
+    delete t.lastLineBytes;
+    if (fits()) return;
+  }
+  for (const t of params.tasks) {
+    t.description = truncateUnits(t.description, TASK_DESCRIPTION_SQUEEZED_UNITS);
+  }
+  if (fits()) return;
+  params.tasks = params.tasks.slice(0, MAX_PAYLOAD_TASKS);
+}
+
+/** Clear the poll / keepalive timer and the poller's state (set emptied, session closed, process died). */
+function stopBackgroundTimer(tracker: BackgroundTaskTracker | undefined): void {
+  if (!tracker) return;
+  if (tracker.timer !== undefined) clearInterval(tracker.timer);
+  tracker.timer = undefined;
+  tracker.output?.clear();
+}
 
 /** ACP `session/set_config_option` id for the Claude Code output style.
  *  Deliberately IDENTICAL to the SDK `Settings` key `outputStyle`, so no
@@ -463,6 +648,10 @@ type Session = {
   taskState: TaskState;
   /** Created on first use by {@link ClaudeAcpAgent.onBackgroundTasksChanged}. */
   backgroundTasks?: BackgroundTaskTracker;
+  /** The SDK's newest `session_state_changed` state, tracked for EVERY such message the reader sees
+   *  (prompt turns and discarded turns included), so an idle-time turn's {@link SESSION_STATE_NOTIFICATION}
+   *  is sent exactly on a change. */
+  sdkState?: string;
 };
 
 /** Compute a stable fingerprint of the session-defining params so we can
@@ -856,6 +1045,8 @@ export class ClaudeAcpAgent implements Agent {
   gatewayAuthRequest?: GatewayAuthRequest;
   /** Maps parent tool use ID → subagent info for spawned teammates. */
   subagentCache: Map<string, SubagentInfo> = new Map();
+  /** Per-instance copy of {@link BACKGROUND_TASK_LAST_LINE_ENABLED}; only tests set it. */
+  backgroundTaskLastLine = BACKGROUND_TASK_LAST_LINE_ENABLED;
   /** Bound on one engine re-read ({@link refreshEngineContext}). A turn's end awaits the
    *  pending re-read, so this caps how long a hung control request can hold it. Measured:
    *  a summary read answers in ~80 ms (brick 063fa47d). */
@@ -2121,6 +2312,7 @@ export class ClaudeAcpAgent implements Agent {
         message.includes("Failed to write to process stdin")
       ) {
         this.logger.error(`Session ${params.sessionId}: Claude Agent process died: ${message}`);
+        stopBackgroundTimer(session.backgroundTasks);
         session.settingsManager.dispose();
         session.input.end();
         delete this.sessions[params.sessionId];
@@ -2334,6 +2526,7 @@ export class ClaudeAcpAgent implements Agent {
       return;
     }
     await this.cancel({ sessionId });
+    stopBackgroundTimer(session.backgroundTasks);
     session.settingsManager.dispose();
     session.abortController.abort();
     session.query.close();
@@ -3973,6 +4166,18 @@ export class ClaudeAcpAgent implements Agent {
                 `${CANCEL_QUEUED_CAPABILITY} ${session.cliCapabilities.includes(CANCEL_QUEUED_CAPABILITY) ? "present" : "absent"}`,
             );
           }
+          // Contract 2: track the SDK state for EVERY message before any routing or discard, so the
+          // idle-time branch below sends `_claude/sessionState` exactly on a change.
+          let sdkStateChanged = false;
+          if (value?.type === "system" && value.subtype === "session_state_changed") {
+            sdkStateChanged = value.state !== session.sdkState;
+            session.sdkState = value.state;
+          }
+          // Monitor's tool result names its task and its deadline (MonitorOutput.taskId/timeoutMs/
+          // persistent); read here, where both routes (prompt and idle) pass.
+          if (value?.type === "user") {
+            void this.noteMonitorResult(sessionId, value);
+          }
           if (value && this.discardWithdrawnTurnMessage(sessionId, session, value)) {
             continue;
           }
@@ -4052,6 +4257,15 @@ export class ClaudeAcpAgent implements Agent {
             }
           } else {
             // Genuine inter-turn (idle) message: emit raw if configured, then forward.
+            // ⚠️ Only HERE, never in the prompt loop nor in its post-turn drain: a prompt's turns are
+            // framed by acpx; this signal frames the turns nobody prompted (Contract 2).
+            if (
+              sdkStateChanged &&
+              value.type === "system" &&
+              value.subtype === "session_state_changed"
+            ) {
+              await this.sendSessionState(sessionId, value.state);
+            }
             if (
               session.emitRawSDKMessages &&
               shouldEmitRawMessage(session.emitRawSDKMessages, value)
@@ -4214,38 +4428,52 @@ export class ClaudeAcpAgent implements Agent {
    * nothing.
    */
   private async onBackgroundTasksChanged(
-    tasks: Array<{ task_id: string; task_type: string; description: string; ambient?: boolean }>,
+    tasks: Array<{
+      task_id: string;
+      task_type: string;
+      description: string;
+      ambient?: boolean;
+      parent_task_id?: string;
+    }>,
     sessionId: string,
   ): Promise<void> {
     const session = this.sessions[sessionId];
     if (!session) return;
-    const tracker = (session.backgroundTasks ??= {
-      live: [],
-      startedAt: new Map(),
-      toolNames: new Map(),
-    });
+    const tracker = trackerOf(session);
     const now = new Date().toISOString();
     tracker.live = tasks
       .filter((t) => t.ambient !== true)
-      .map((t) => ({ taskId: t.task_id, taskType: t.task_type, description: t.description }));
+      .map((t) => ({
+        taskId: t.task_id,
+        taskType: t.task_type,
+        description: t.description,
+        ...(typeof t.parent_task_id === "string" &&
+          t.parent_task_id.length > 0 && { parentTaskId: t.parent_task_id }),
+      }));
     const liveIds = new Set(tracker.live.map((t) => t.taskId));
     for (const id of tracker.live.map((t) => t.taskId)) {
       if (!tracker.startedAt.has(id)) tracker.startedAt.set(id, now);
     }
-    for (const id of [...tracker.startedAt.keys()]) {
-      if (!liveIds.has(id)) tracker.startedAt.delete(id);
-    }
-    for (const id of [...tracker.toolNames.keys()]) {
-      if (!liveIds.has(id)) tracker.toolNames.delete(id);
+    for (const map of [
+      tracker.startedAt,
+      tracker.toolNames,
+      tracker.toolUseIds,
+      tracker.monitorResults,
+      tracker.output,
+    ]) {
+      for (const id of [...(map?.keys() ?? [])]) {
+        if (!liveIds.has(id)) map?.delete(id);
+      }
     }
     await this.sendBackgroundTasks(sessionId, tracker, now);
+    this.syncBackgroundTimer(sessionId, session, tracker);
   }
 
   /**
    * `task_started`: remember which tool started the task, so the payload can
-   * name it (Monitor vs a plain command). When the task is already in the live
-   * set (the SDK sent `background_tasks_changed` first), the set is re-sent with
-   * the name.
+   * name it (Monitor vs a plain command) and read its launch input (the
+   * timeouts). When the task is already in the live set (the SDK sent
+   * `background_tasks_changed` first), the set is re-sent with the name.
    */
   private async onBackgroundTaskStarted(
     taskId: string,
@@ -4253,15 +4481,36 @@ export class ClaudeAcpAgent implements Agent {
     sessionId: string,
   ): Promise<void> {
     const session = this.sessions[sessionId];
-    const toolName = toolUseId ? this.toolUseCache[toolUseId]?.name : undefined;
-    if (!session || !toolName) return;
-    const tracker = (session.backgroundTasks ??= {
-      live: [],
-      startedAt: new Map(),
-      toolNames: new Map(),
-    });
+    if (!session || !toolUseId) return;
+    const tracker = trackerOf(session);
+    (tracker.toolUseIds ??= new Map()).set(taskId, toolUseId);
+    const toolName = this.toolUseCache[toolUseId]?.name;
+    if (!toolName) return;
     tracker.toolNames.set(taskId, toolName);
     if (tracker.live.some((t) => t.taskId === taskId)) {
+      await this.sendBackgroundTasks(sessionId, tracker, new Date().toISOString());
+    }
+  }
+
+  /**
+   * A tool result shaped like Monitor's (`MonitorOutput`: `taskId` + `timeoutMs`, `persistent?`):
+   * remember it by task id. It is used only for a task whose tool is Monitor (decided at send
+   * time, so a result read before the prompt loop cached the tool_use is not lost). A live task's
+   * set is re-sent with the deadline.
+   */
+  private async noteMonitorResult(sessionId: string, message: SDKMessage): Promise<void> {
+    const result = (message as { tool_use_result?: unknown }).tool_use_result;
+    if (!result || typeof result !== "object") return;
+    const r = result as { taskId?: unknown; timeoutMs?: unknown; persistent?: unknown };
+    if (typeof r.taskId !== "string" || typeof r.timeoutMs !== "number") return;
+    const session = this.sessions[sessionId];
+    if (!session) return;
+    const tracker = trackerOf(session);
+    (tracker.monitorResults ??= new Map()).set(r.taskId, {
+      timeoutMs: r.timeoutMs,
+      persistent: r.persistent === true,
+    });
+    if (tracker.live.some((t) => t.taskId === r.taskId)) {
       await this.sendBackgroundTasks(sessionId, tracker, new Date().toISOString());
     }
   }
@@ -4277,40 +4526,252 @@ export class ClaudeAcpAgent implements Agent {
   private async announceBackgroundTasks(sessionId: string): Promise<void> {
     const session = this.sessions[sessionId];
     if (!session) return;
-    const tracker: BackgroundTaskTracker = (session.backgroundTasks ??= {
-      live: [],
-      startedAt: new Map(),
-      toolNames: new Map(),
-    });
+    const tracker = trackerOf(session);
     tracker.lastSentKey = undefined;
     await this.sendBackgroundTasks(sessionId, tracker, new Date().toISOString());
+    this.syncBackgroundTimer(sessionId, session, tracker);
   }
 
+  /** The payload's tasks (Contract 1), before the whole-params cap. */
+  private backgroundTaskPayloads(
+    tracker: BackgroundTaskTracker,
+    at: string,
+  ): BackgroundTaskPayload[] {
+    const startedOf = (id: string) => tracker.startedAt.get(id) ?? at;
+    // `lastLine` only on the ≤ 3 most recently started pollable tasks; a tie goes to the later
+    // SDK entry (the SDK lists oldest first).
+    const lineIds = new Set(
+      this.backgroundTaskLastLine
+        ? tracker.live
+            .map((t, i) => ({ t, i }))
+            .filter(({ t }) => t.taskType === "local_bash")
+            .sort((a, b) => startedOf(b.t.taskId).localeCompare(startedOf(a.t.taskId)) || b.i - a.i)
+            .slice(0, TASK_LAST_LINE_MAX_TASKS)
+            .map(({ t }) => t.taskId)
+        : [],
+    );
+    return tracker.live.map((t) => {
+      const toolName = tracker.toolNames.get(t.taskId);
+      const toolUseId = tracker.toolUseIds?.get(t.taskId);
+      const toolUse = toolUseId ? this.toolUseCache[toolUseId] : undefined;
+      const tool = toolName ?? toolUse?.name;
+      const input = (toolUse?.input ?? {}) as {
+        run_in_background?: unknown;
+        timeout?: unknown;
+        timeout_ms?: unknown;
+      };
+      let timeoutMs: number | undefined;
+      let persistent = false;
+      if (tool === "Bash") {
+        // Only an explicit background launch: a command moved to the background by Ctrl+B or by
+        // its foreground timeout (`backgroundedByUser` / `timedOutAfterMs`) never had
+        // `run_in_background: true`, and its `timeout` was the FOREGROUND bound, not a deadline.
+        if (input.run_in_background === true)
+          timeoutMs = clampTimeout(input.timeout, BASH_TIMEOUT_MAX_MS);
+      } else if (tool === "Monitor") {
+        const result = tracker.monitorResults?.get(t.taskId);
+        if (result?.persistent === true || result?.timeoutMs === 0) {
+          persistent = true;
+        } else {
+          timeoutMs =
+            clampTimeout(result?.timeoutMs, MONITOR_TIMEOUT_MAX_MS) ??
+            clampTimeout(input.timeout_ms, MONITOR_TIMEOUT_MAX_MS);
+        }
+      }
+      const out = tracker.output?.get(t.taskId);
+      const showOutput = out !== undefined && !out.stopped && out.outputBytes !== undefined;
+      const showLine = showOutput && lineIds.has(t.taskId) && out.lastLine !== undefined;
+      return {
+        taskId: t.taskId,
+        taskType: t.taskType,
+        description: truncateUnits(t.description, TASK_DESCRIPTION_MAX_UNITS),
+        startedAt: startedOf(t.taskId),
+        ...(toolName && { toolName }),
+        ...(timeoutMs !== undefined && { timeoutMs }),
+        ...(persistent && { persistent: true as const }),
+        ...(t.parentTaskId !== undefined && { parentTaskId: t.parentTaskId }),
+        ...(showOutput && { outputBytes: out.outputBytes, outputChangedAt: out.outputChangedAt }),
+        ...(showLine && { lastLine: out.lastLine, lastLineBytes: out.lastLineBytes }),
+      };
+    });
+  }
+
+  /**
+   * `mode: "event"` — a membership or field change: sent unless the tasks (output fields aside)
+   * equal the last DELIVERED payload's. `"keepalive"` — sent regardless (fresh `at`).
+   * `"refresh"` — sent only when the tasks, output fields included, differ from the last delivered.
+   */
   private async sendBackgroundTasks(
     sessionId: string,
     tracker: BackgroundTaskTracker,
     at: string,
+    mode: "event" | "keepalive" | "refresh" = "event",
   ): Promise<void> {
-    const tasks: BackgroundTaskPayload[] = tracker.live.map((t) => {
-      const toolName = tracker.toolNames.get(t.taskId);
-      return {
-        taskId: t.taskId,
-        taskType: t.taskType,
-        description: t.description,
-        startedAt: tracker.startedAt.get(t.taskId) ?? at,
-        ...(toolName && { toolName }),
-      };
-    });
-    const key = JSON.stringify(tasks);
-    if (key === tracker.lastSentKey) return;
+    const params = {
+      sessionId,
+      at,
+      keepaliveMs: BACKGROUND_TASKS_KEEPALIVE_MS,
+      tasks: this.backgroundTaskPayloads(tracker, at),
+    };
+    capBackgroundTasksParams(params);
+    const key = JSON.stringify(params.tasks.map(withoutOutputFields));
+    const fullKey = JSON.stringify(params.tasks);
+    if (mode === "event" && key === tracker.lastSentKey) return;
+    if (mode === "refresh" && fullKey === tracker.lastSentFullKey) return;
     try {
-      await this.client.extNotification(BACKGROUND_TASKS_NOTIFICATION, { sessionId, at, tasks });
+      await this.client.extNotification(BACKGROUND_TASKS_NOTIFICATION, params);
       // Recorded only once delivered: a failed send (above all of the EMPTY set, which would leave
       // the client believing work is live until its 15-min ceiling) is re-sent at the next event
-      // instead of being deduplicated away (test-engineer D5, brick cec4c064).
+      // instead of being deduplicated away (test-engineer D5, brick cec4c064). A failed refresh or
+      // keepalive is the same: the next event sends whatever it carries, and the next tick retries.
       tracker.lastSentKey = key;
+      tracker.lastSentFullKey = fullKey;
+      tracker.lastSentAt = Date.now();
     } catch (err) {
+      tracker.lastSentKey = undefined;
       this.logger.error(`Session ${sessionId}: failed to send background tasks:`, err);
+    }
+  }
+
+  /** Run the 30 s poll / refresh timer exactly while the set is non-empty. */
+  private syncBackgroundTimer(
+    sessionId: string,
+    session: Session,
+    tracker: BackgroundTaskTracker,
+  ): void {
+    if (tracker.live.length === 0) {
+      stopBackgroundTimer(tracker);
+      return;
+    }
+    if (tracker.timer !== undefined) return;
+    const timer = setInterval(() => {
+      void this.backgroundTasksTick(sessionId, session, tracker);
+    }, TASK_OUTPUT_POLL_MS);
+    // Never what keeps the adapter process alive.
+    timer.unref?.();
+    tracker.timer = timer;
+  }
+
+  /**
+   * One timer tick: poll output, then decide a refresh. Cadence (Contract 1): a keepalive after
+   * {@link BACKGROUND_TASKS_KEEPALIVE_MS} without a delivered send; with `lastLine` on, a refresh
+   * after ≥ {@link BACKGROUND_TASKS_REFRESH_MIN_MS} when output changed. Polling feeds the send and
+   * never triggers one by itself; nothing here can delay a membership send (those go out from the
+   * message loop on their own).
+   */
+  private async backgroundTasksTick(
+    sessionId: string,
+    session: Session,
+    tracker: BackgroundTaskTracker,
+  ): Promise<void> {
+    if (
+      this.sessions[sessionId] !== session ||
+      session.backgroundTasks !== tracker ||
+      tracker.live.length === 0
+    ) {
+      stopBackgroundTimer(tracker);
+      return;
+    }
+    if (tracker.ticking) return;
+    tracker.ticking = true;
+    try {
+      await this.pollTaskOutputs(session, tracker);
+      if (tracker.timer === undefined || tracker.live.length === 0) return;
+      const since = Date.now() - (tracker.lastSentAt ?? 0);
+      const at = new Date().toISOString();
+      if (since >= BACKGROUND_TASKS_KEEPALIVE_MS) {
+        await this.sendBackgroundTasks(sessionId, tracker, at, "keepalive");
+      } else if (this.backgroundTaskLastLine && since >= BACKGROUND_TASKS_REFRESH_MIN_MS) {
+        await this.sendBackgroundTasks(sessionId, tracker, at, "refresh");
+      }
+    } finally {
+      tracker.ticking = false;
+    }
+  }
+
+  /**
+   * `getTaskOutput` for every live `local_bash` task — the SDK's undeclared control request
+   * (CONCEPTION §13.3 feature-detect and fail-soft). Detected once per query; each call raced
+   * against {@link TASK_OUTPUT_TIMEOUT_MS} and shape-checked; a task that fails
+   * {@link TASK_OUTPUT_MAX_FAILURES} times in a row is not polled again. Never throws.
+   */
+  private async pollTaskOutputs(session: Session, tracker: BackgroundTaskTracker): Promise<void> {
+    if (tracker.pollQuery !== session.query) {
+      tracker.pollQuery = session.query;
+      tracker.canPoll =
+        typeof (session.query as { getTaskOutput?: unknown }).getTaskOutput === "function";
+      if (!tracker.canPoll && !loggedNoTaskOutput) {
+        loggedNoTaskOutput = true;
+        this.logger.log(
+          "[claude-agent-acp] this Claude Agent SDK's query has no getTaskOutput: background-task output is not polled",
+        );
+      }
+    }
+    if (!tracker.canPoll) return;
+    const query = session.query as unknown as { getTaskOutput(taskId: string): Promise<unknown> };
+    const outputs = (tracker.output ??= new Map());
+    await Promise.all(
+      tracker.live
+        .filter((t) => t.taskType === "local_bash")
+        .map(async ({ taskId }) => {
+          let state = outputs.get(taskId);
+          if (!state) {
+            state = { failures: 0, stopped: false };
+            outputs.set(taskId, state);
+          }
+          if (state.stopped) return;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let answer: ReturnType<typeof validTaskOutput>;
+          try {
+            answer = validTaskOutput(
+              await Promise.race([
+                query.getTaskOutput(taskId),
+                new Promise((_, reject) => {
+                  timer = setTimeout(
+                    () => reject(new Error("getTaskOutput timed out")),
+                    TASK_OUTPUT_TIMEOUT_MS,
+                  );
+                }),
+              ]),
+            );
+          } catch {
+            answer = undefined;
+          } finally {
+            clearTimeout(timer);
+          }
+          // The task left the set (or the set emptied) while the call ran: drop the answer.
+          if (outputs.get(taskId) !== state) return;
+          if (!answer) {
+            state.failures += 1;
+            if (state.failures >= TASK_OUTPUT_MAX_FAILURES) {
+              state.stopped = true;
+              this.logger.log(
+                `[claude-agent-acp] getTaskOutput failed ${state.failures} times in a row for task ${taskId}: no longer polled`,
+              );
+            }
+            return;
+          }
+          state.failures = 0;
+          if (state.outputBytes !== answer.total_bytes) {
+            state.outputBytes = answer.total_bytes;
+            state.outputChangedAt = new Date().toISOString();
+          }
+          const line = lastOutputLine(answer.output);
+          state.lastLine = line?.lastLine;
+          state.lastLineBytes = line?.lastLineBytes;
+        }),
+    );
+  }
+
+  private async sendSessionState(sessionId: string, state: string): Promise<void> {
+    try {
+      await this.client.extNotification(SESSION_STATE_NOTIFICATION, {
+        sessionId,
+        at: new Date().toISOString(),
+        state,
+      });
+    } catch (err) {
+      this.logger.error(`Session ${sessionId}: failed to send session state:`, err);
     }
   }
 

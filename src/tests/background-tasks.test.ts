@@ -4,7 +4,8 @@
 // background set (REPLACE semantics) but no clock. acpx-ui needs the set to tell
 // a healthy wait on a background helper from a stuck turn, and a clock to show
 // how long the helper has run. These rows pin the forwarded contract:
-// `{ sessionId, at, tasks: [{ taskId, taskType, description, startedAt, toolName? }] }`,
+// `{ sessionId, at, keepaliveMs, tasks: [{ taskId, taskType, description, startedAt, toolName? }] }`
+// (v2 fields: src/tests/background-tasks-v2.test.ts),
 // ambient tasks dropped, `startedAt` stable across payloads, the empty set sent,
 // and both routes (inside a prompt, and idle between turns).
 
@@ -160,7 +161,12 @@ describe("_claude/backgroundTasks (brick cec4c064)", () => {
     expect(sent[1].tasks[1].startedAt).toBe(sent[1].at);
     expect(sent[1].tasks[1].startedAt > a1Start).toBe(true);
     expect(sent[2].tasks[0].startedAt).toBe(sent[1].tasks[1].startedAt);
-    expect(sent[3]).toEqual({ sessionId: "s", at: expect.stringMatching(ISO), tasks: [] });
+    expect(sent[3]).toEqual({
+      sessionId: "s",
+      at: expect.stringMatching(ISO),
+      keepaliveMs: 300000,
+      tasks: [],
+    });
   });
 
   it("a task that leaves and returns gets a fresh startedAt", async () => {
@@ -267,7 +273,12 @@ describe("_claude/backgroundTasks per adapter process (D4, D5)", () => {
       await flush();
       const sent = bgPayloads(t.wire);
       expect(sent).toHaveLength(1);
-      expect(sent[0]).toEqual({ sessionId: "s", at: expect.stringMatching(ISO), tasks: [] });
+      expect(sent[0]).toEqual({
+        sessionId: "s",
+        at: expect.stringMatching(ISO),
+        keepaliveMs: 300000,
+        tasks: [],
+      });
     });
   }
 
