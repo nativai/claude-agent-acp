@@ -361,9 +361,9 @@ export const BACKGROUND_TASKS_PARAMS_MAX_BYTES = 6144;
 export const BACKGROUND_TASK_LAST_LINE_ENABLED = false;
 const TASK_DESCRIPTION_MAX_UNITS = 200;
 const TASK_DESCRIPTION_SQUEEZED_UNITS = 80;
+const TASK_DESCRIPTION_MIN_UNITS = 32;
 const TASK_LAST_LINE_MAX_UNITS = 160;
 const TASK_LAST_LINE_MAX_TASKS = 3;
-const MAX_PAYLOAD_TASKS = 20;
 const BASH_TIMEOUT_MAX_MS = 7_200_000;
 const MONITOR_TIMEOUT_MAX_MS = 1_800_000;
 
@@ -506,12 +506,23 @@ function withoutOutputFields(task: BackgroundTaskPayload): BackgroundTaskPayload
   return rest;
 }
 
+let loggedOverCap = false;
+
 /**
- * The whole-params cap (Contract 1): over {@link BACKGROUND_TASKS_PARAMS_MAX_BYTES} of JSON, drop
- * `lastLine`/`lastLineBytes` oldest-started first, then cut descriptions to 80 units, then keep the
- * first 20 tasks — in that order, each step only while still over.
+ * The whole-params cap (Contract 1 as amended by CONCEPTION §13.5 item 1, HoD 2026-12-08): over
+ * {@link BACKGROUND_TASKS_PARAMS_MAX_BYTES} of JSON, drop `lastLine`/`lastLineBytes` oldest-started
+ * first, then cut descriptions to 80 units, then to 32 — in that order, each step only while still
+ * over. Still over ⇒ sent anyway, one log line per process. A payload may hold more than 20 tasks;
+ * acpx-ui keeps the first 20 on parse.
+ * ⚠️ Do NOT add a step that drops tasks to make it fit (§13.3's "keep the first 20" was withdrawn):
+ * atrium derives the state, the count, the deadlines and overdue from the set's membership, so a
+ * missing task is a wrong state while an oversize line is only an oversize line. Pinned by the
+ * worst-case and 40-task rows in src/tests/background-tasks-v2.test.ts.
  */
-export function capBackgroundTasksParams(params: { tasks: BackgroundTaskPayload[] }): void {
+export function capBackgroundTasksParams(
+  params: { tasks: BackgroundTaskPayload[] },
+  logger?: Logger,
+): void {
   const fits = () =>
     Buffer.byteLength(JSON.stringify(params), "utf8") <= BACKGROUND_TASKS_PARAMS_MAX_BYTES;
   if (fits()) return;
@@ -527,7 +538,14 @@ export function capBackgroundTasksParams(params: { tasks: BackgroundTaskPayload[
     t.description = truncateUnits(t.description, TASK_DESCRIPTION_SQUEEZED_UNITS);
   }
   if (fits()) return;
-  params.tasks = params.tasks.slice(0, MAX_PAYLOAD_TASKS);
+  for (const t of params.tasks) {
+    t.description = truncateUnits(t.description, TASK_DESCRIPTION_MIN_UNITS);
+  }
+  if (fits() || loggedOverCap) return;
+  loggedOverCap = true;
+  logger?.log(
+    `[claude-agent-acp] _claude/backgroundTasks params exceed ${BACKGROUND_TASKS_PARAMS_MAX_BYTES} bytes after every cap step; sent anyway (every task kept)`,
+  );
 }
 
 /** Clear the poll / keepalive timer and the poller's state (set emptied, session closed, process died). */
@@ -4613,7 +4631,7 @@ export class ClaudeAcpAgent implements Agent {
       keepaliveMs: BACKGROUND_TASKS_KEEPALIVE_MS,
       tasks: this.backgroundTaskPayloads(tracker, at),
     };
-    capBackgroundTasksParams(params);
+    capBackgroundTasksParams(params, this.logger);
     const key = JSON.stringify(params.tasks.map(withoutOutputFields));
     const fullKey = JSON.stringify(params.tasks);
     if (mode === "event" && key === tracker.lastSentKey) return;

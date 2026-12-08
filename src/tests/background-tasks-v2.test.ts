@@ -544,7 +544,8 @@ describe("payload cap (T7) and description cap", () => {
     expect(params.tasks.every((x) => x.description.length === desc)).toBe(true);
   });
 
-  it("cap order: more than 20 tasks still over after squeezing ⇒ the first 20 are kept", () => {
+  it("never drops a task: 40 tasks over the cap ⇒ all 40 sent, descriptions cut to 32 (§13.5 item 1)", () => {
+    const logs: string[] = [];
     const params = {
       sessionId: "s",
       at: "2026-12-08T20:00:00.000Z",
@@ -555,10 +556,88 @@ describe("payload cap (T7) and description cap", () => {
         startedAt: "2026-12-08T20:00:00.000Z",
       })),
     };
-    capBackgroundTasksParams(params);
+    capBackgroundTasksParams(params, { log: (m: string) => logs.push(m), error: () => {} });
+    expect(params.tasks).toHaveLength(40);
+    expect(params.tasks.map((t) => t.taskId)).toEqual(
+      Array.from({ length: 40 }, (_, i) => "t" + i),
+    );
+    expect(params.tasks.every((t) => t.description.length === 32)).toBe(true);
+  });
+
+  // CONCEPTION §13.5 item 1 (HoD 2026-12-08): the last step cuts descriptions to 32 units; a task is
+  // never dropped; still over ⇒ sent anyway, one log line per process.
+  const fullTask = (i: number, desc: string, parent: boolean) => ({
+    taskId: "b" + String(i).padStart(8, "0"),
+    taskType: "local_bash",
+    description: desc,
+    startedAt: "2026-12-08T20:41:33.422Z",
+    toolName: "Monitor",
+    timeoutMs: 1800000,
+    ...(parent && { parentTaskId: "a84d00453e28e1640" }),
+    outputBytes: 123456789,
+    outputChangedAt: "2026-12-08T20:41:33.422Z",
+    lastLine: "漢".repeat(160),
+    lastLineBytes: 480,
+  });
+  const header = {
+    sessionId: "5dddb8b9-d8c4-4f05-a23a-a166765adf26",
+    at: "2026-12-08T20:41:33.422Z",
+    keepaliveMs: 300000,
+  };
+
+  it("32-unit step: 20 tasks with CJK descriptions and ordinary fields ⇒ descriptions cut to 32, every task kept, fits", () => {
+    const params = {
+      ...header,
+      tasks: Array.from({ length: 20 }, (_, i) => ({
+        taskId: "b" + String(i).padStart(8, "0"),
+        taskType: "local_bash",
+        description: "漢".repeat(200),
+        startedAt: "2026-12-08T20:41:33.422Z",
+        toolName: "Bash",
+        timeoutMs: 600000,
+      })),
+    };
+    const logs: string[] = [];
+    capBackgroundTasksParams(params, { log: (m: string) => logs.push(m), error: () => {} });
     expect(params.tasks).toHaveLength(20);
-    expect(params.tasks[0].taskId).toBe("t0");
-    expect(params.tasks[19].taskId).toBe("t19");
+    expect(params.tasks.every((t) => t.description === "漢".repeat(31) + "…")).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(params))).toBeLessThanOrEqual(
+      BACKGROUND_TASKS_PARAMS_MAX_BYTES,
+    );
+    expect(logs).toHaveLength(0);
+  });
+
+  it("worst case (20 tasks, CJK, every field set) is STILL over after the 32-unit step: sent with every task, one log line per process", () => {
+    // Measured: 6295 bytes without parentTaskId, 6995 with it — the cap cannot hold here without
+    // dropping a task, which membership forbids.
+    const logs: string[] = [];
+    const logger = { log: (m: string) => logs.push(m), error: () => {} };
+    const params = {
+      ...header,
+      tasks: Array.from({ length: 20 }, (_, i) => fullTask(i, "漢".repeat(500), true)),
+    };
+    capBackgroundTasksParams(params, logger);
+    expect(params.tasks).toHaveLength(20);
+    expect(params.tasks.map((t) => t.taskId)).toEqual(
+      Array.from({ length: 20 }, (_, i) => "b" + String(i).padStart(8, "0")),
+    );
+    expect(params.tasks.every((t) => t.description.length === 32 && t.lastLine === undefined)).toBe(
+      true,
+    );
+    const bytes = Buffer.byteLength(JSON.stringify(params));
+    expect(bytes).toBeGreaterThan(BACKGROUND_TASKS_PARAMS_MAX_BYTES);
+    expect(bytes).toBeLessThan(7200);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("sent anyway");
+    // A second over-cap payload in the same process logs nothing more.
+    capBackgroundTasksParams(
+      {
+        ...header,
+        tasks: Array.from({ length: 20 }, (_, i) => fullTask(i, "漢".repeat(500), true)),
+      },
+      logger,
+    );
+    expect(logs).toHaveLength(1);
   });
 
   it("a payload that fits is not touched (no description squeeze, no task dropped)", () => {
