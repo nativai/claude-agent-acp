@@ -320,6 +320,55 @@ describe("createSession options merging", () => {
     });
   });
 
+  // brick 0dacf194: an acpx account switch resumes the session under another account;
+  // CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 keeps Claude Code (2.1.341+) from stopping there.
+  describe("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG default", () => {
+    let original: string | undefined;
+
+    beforeEach(() => {
+      original = process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG;
+      delete process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG;
+    });
+
+    afterEach(() => {
+      if (original !== undefined) {
+        process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = original;
+      } else {
+        delete process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG;
+      }
+    });
+
+    it("defaults CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG to 1 when nothing sets it", async () => {
+      await agent.newSession({ cwd: "/test", mcpServers: [] });
+
+      expect(capturedOptions?.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG).toBe("1");
+    });
+
+    it("lets process.env override the default", async () => {
+      process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = "0";
+
+      await agent.newSession({ cwd: "/test", mcpServers: [] });
+
+      expect(capturedOptions?.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG).toBe("0");
+    });
+
+    it("lets a caller-provided env override the default", async () => {
+      await agent.newSession({
+        cwd: "/test",
+        mcpServers: [],
+        _meta: {
+          claudeCode: {
+            options: {
+              env: { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "0" },
+            },
+          },
+        },
+      });
+
+      expect(capturedOptions?.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG).toBe("0");
+    });
+  });
+
   // brick 063fa47d: every engine compacts at its model's FULL window, whatever the server
   // flag says (Daniel 2026-12-04) — unless the environment already chose a window.
   describe("CLAUDE_CODE_AUTO_COMPACT_WINDOW enforcement", () => {

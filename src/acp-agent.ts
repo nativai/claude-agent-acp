@@ -3758,6 +3758,13 @@ export class ClaudeAcpAgent implements Agent {
         // value is above every window; the engine clamps it to the model's own). process.env and the caller's env
         // still win, so a test session can lower the window on purpose.
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(ENFORCED_AUTO_COMPACT_WINDOW),
+        // Default only (brick 0dacf194). acpx's subscription switch / auto-failover resumes a
+        // session under ANOTHER account's CLAUDE_CONFIG_DIR. Claude Code 2.1.341 "stops
+        // `claude -p` before continuing another account's session (rolling out)"; this var
+        // is its documented opt-out. On devbox 2026-12-10 the stop did not reproduce on
+        // 2.1.341 in either print or stream-json mode (flag apparently not yet on), so this
+        // guards the rollout, not an observed failure. process.env and the caller's env win.
+        CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1",
         ...process.env,
         ...userProvidedOptions?.env,
         ...createEnvForGateway(this.gatewayAuthRequest),
