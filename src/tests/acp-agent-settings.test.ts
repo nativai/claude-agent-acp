@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -51,6 +51,14 @@ describe("ClaudeAcpAgent settings", () => {
     });
     return { getCapturedOptions: () => capturedOptions, setModelSpy };
   }
+
+  // The first import of acp-agent.js (plus the real SDK via importActual) is a cold
+  // transform+load that took 4.3–5.5 s on a loaded devbox workbench, past vitest's 5 s
+  // default, and timed out whichever test ran first (brick 0dacf194). Pay it once here,
+  // under a generous timeout; each test's import after vi.resetModules() is then warm.
+  beforeAll(async () => {
+    await import("../acp-agent.js");
+  }, 60_000);
 
   beforeEach(async () => {
     tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "acp-agent-settings-"));
